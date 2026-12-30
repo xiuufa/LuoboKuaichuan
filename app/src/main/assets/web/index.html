@@ -61,7 +61,7 @@
   <div class="composer-dock-inner">
     <div id="dropzone" class="dropzone">
       <span class="dropzone-icon">⇣</span>
-      <span class="dropzone-text">把文件拖到页面任意位置上传</span>
+      <span class="dropzone-text">把文件或文件夹拖到页面任意位置上传</span>
     </div>
     <div class="composer" id="composer">
       <textarea id="textInput" rows="2" placeholder="输入要发送的文本，Enter 发送，Shift+Enter 换行…"></textarea>
@@ -71,7 +71,10 @@
             <span class="tool-icon">＋</span><span>文件</span>
             <input id="fileInput" type="file" multiple hidden>
           </label>
-          <button id="btnClipboard" class="tool-btn" title="发送剪贴板内容">剪贴板</button>
+          <label class="tool-btn file-label" title="选择文件夹发送（自动打包）">
+            <span class="tool-icon">＋</span><span>文件夹</span>
+            <input id="folderInput" type="file" webkitdirectory multiple hidden>
+          </label>
         </div>
         <button id="btnSendText" class="send-btn" title="发送" aria-label="发送">↑</button>
       </div>

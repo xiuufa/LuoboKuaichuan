@@ -32,6 +32,7 @@ struct BoardItem {
     std::string state = kStateReady;
     uint64_t received = 0;
     std::string fileName;  // 文件在数据目录中的实际文件名（仅 file 使用）
+    std::string folder;    // 文件夹包解包后的目录名；空表示普通文件
 
     bool isText() const { return kind == kKindText; }
     bool isReady() const { return state == kStateReady; }
@@ -55,10 +56,11 @@ public:
 
     BoardItem addText(const std::string& text, const std::string& sender, const std::string& senderId);
 
-    // 返回 {条目, 待写入的临时文件路径}
+    // 返回 {条目, 待写入的临时文件路径}；folder 非空表示这是「文件夹包」（客户端打好的 zip）
     std::pair<BoardItem, std::string> beginFile(const std::string& name, uint64_t size,
                                                 const std::string& mime, const std::string& sender,
-                                                const std::string& senderId);
+                                                const std::string& senderId,
+                                                const std::string& folder = "");
 
     uint64_t appendReceived(const std::string& id, uint64_t bytes);
     std::optional<BoardItem> completeFile(const std::string& id);
@@ -74,9 +76,12 @@ public:
 private:
     void persistLocked();
     void loadLocked();
+    void loadOrphanTempsLocked();
     std::string newIdLocked();
     std::string uniqueFileNameLocked(const std::string& rawName) const;
+    std::string uniqueDirNameLocked(const std::string& rawName) const;
     void removeItemLocked(size_t index);
+    void removeFilesLocked(const BoardItem& item);
     static std::string sanitizeFileName(const std::string& raw);
     static int64_t nowMillis();
 

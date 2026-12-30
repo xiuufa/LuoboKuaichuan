@@ -106,12 +106,20 @@ class BoardClient(baseUrl: String) {
         return BoardItem.fromJson(item)
     }
 
-    fun initUpload(name: String, size: Long, mime: String, sender: String, senderId: String): UploadTicket {
+    fun initUpload(
+        name: String,
+        size: Long,
+        mime: String,
+        sender: String,
+        senderId: String,
+        folder: String = ""
+    ): UploadTicket {
         val body = Json.stringify(
             Json.obj(
                 "name" to name,
                 "size" to size,
                 "mime" to mime,
+                "folder" to folder,
                 "sender" to sender,
                 "senderId" to senderId
             )

@@ -30,9 +30,6 @@
     <string name="board_empty">还没有内容</string>
     <string name="board_initializing">正在载入传输板…</string>
     <string name="board_connection_lost">连接已断开，正在重试…</string>
-    <string name="board_clear_confirm">清空传输板？</string>
-    <string name="board_clear_message">将删除全部文字与本地文件，不可恢复。</string>
-    <string name="board_cleared">传输板已清空</string>
 
     <!-- ============ 输入栏 ============ -->
     <string name="input_hint">输入文字 / 发送粘贴板</string>
@@ -42,13 +39,11 @@
 
     <!-- ============ 菜单 ============ -->
     <string name="action_scan">扫一扫</string>
-    <string name="action_pick_file">选择文件发送</string>
     <string name="action_open_folder">打开本地文件夹</string>
-    <string name="action_send_clipboard">发送剪贴板</string>
     <string name="action_open_browser">在浏览器中打开</string>
-    <string name="action_settings">设置</string>
+    <string name="action_settings">我的设备名称</string>
     <string name="action_help">使用帮助</string>
-    <string name="action_clear">清空传输板</string>
+    <string name="action_more_info">更多信息</string>
     <string name="action_disconnect">断开连接</string>
     <string name="action_battery">后台保活设置</string>
 
@@ -65,6 +60,7 @@
     <string name="action_stop_send">取消发送</string>
     <string name="badge_text">文本</string>
     <string name="badge_file">文件</string>
+    <string name="badge_folder">文件夹</string>
 
     <!-- ============ 状态 ============ -->
     <string name="state_queued">等待发送</string>
@@ -98,18 +94,21 @@
     <string name="save_failed">保存失败：%1$s</string>
     <string name="network_error">网络错误：%1$s</string>
     <string name="pending_files_added">已加入发送队列</string>
+    <string name="folder_packing">正在打包文件夹…</string>
+    <string name="folder_pack_failed">打包文件夹失败，可能是空文件夹或没有读取权限</string>
+    <string name="folder_pack_ready">已打包并加入发送队列：%1$s</string>
+    <string name="folder_unpacked">已解包到：%1$s</string>
     <string name="share_hosting_started">未连接电脑，已开启共享；文件会直接加入传输板，让对方扫码或打开网址下载。</string>
     <string name="saving">正在保存…</string>
     <string name="file_receiving_tip">文件还在接收中，请稍候</string>
 
     <!-- ============ 设置 ============ -->
-    <string name="settings_title">设置</string>
+    <string name="settings_title">我的设备名称</string>
     <string name="settings_device_name">设备名称（其它设备看到的名字）</string>
     <string name="settings_device_name_hint">例如：我的手机</string>
     <string name="settings_storage_title">文件保存目录</string>
     <string name="settings_save">保存</string>
     <string name="settings_saved">设置已保存</string>
-    <string name="settings_clear_board">清空传输板</string>
 
     <!-- ============ 权限 ============ -->
     <string name="permission_notification_rationale">Android 13+ 需要通知权限来展示前台服务常驻通知</string>
@@ -140,7 +139,9 @@
     <!-- ============ 帮助 ============ -->
     <string name="help_title">萝卜快传使用帮助</string>
     <string name="help_ok">知道了</string>
-    <string name="help_open_folder">打开文件夹</string>
+    <string name="more_info_title">更多信息</string>
+    <string name="more_info_ok">知道了</string>
+    <string name="more_info_message">本项目仓库地址：\n\nGitHub\nhttps://github.com/xiuufa/LuoboKuaichuan\n\nGitee\nhttps://gitee.com/xiuufa/LuoboKuaichuan\n\n点击地址可直接打开。</string>
     <string name="folder_open_failed">无法打开系统文件管理器，已复制文件夹路径：%1$s</string>
     <string name="help_notice">注意：\n跨公网/校园网无法互传！\n请确保设备在同一 WiFi 或热点下。</string>
     <string name="help_message">一、萝卜快传是什么\n萝卜快传是局域网「共享传输板」：一台设备打开开关作为主机，其它手机 / 电脑 / Linux 扫码或打开网址加入，所有设备看到同一份列表，可以互发文本、任意格式文件，随传随看。\n\n二、作为主机（手机）\n1. 打开界面上的「本机共享」开关\n2. 屏幕会显示二维码和网址，例如 http://192.168.1.5:8080\n3. 其它设备扫码，或浏览器打开该网址即可加入\n4. 收到的文件保存在：%1$s\n\n三、作为客户端（扫码加入别的主机）\n点右上角「+ → 扫一扫」，扫描主机屏幕上的二维码，之后界面会变成对方的传输板：\n• 下方输入框发文字\n• 点「+ → 选择文件」或从其它应用分享文件过来\n• 点文字复制，左滑删除，大文件删除需二次确认\n• 发送中的文件可以暂停 / 继续 / 取消\n\n四、电脑 / Linux / 脚本\n网页端与手机端共用一套 HTTP API，接口说明见项目的 docs/API.md，\nPython 脚本可直接调用（仓库内 tools/luobo_api.py 是示例）。\n\n五、常见问题\n• 打不开网页：确认在同一 WiFi/热点、共享开关已开启、IP 是 WiFi 地址\n• 后台被清理：点「+ → 后台保活设置」，允许后台运行并关闭电池优化\n• 文件找不到：检查是否已授予「所有文件访问权限」，未授权时会存到应用私有目录</string>

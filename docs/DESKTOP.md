@@ -33,13 +33,46 @@
 命令行参数：
 
 ```
-luobo [--port 8080] [--data DIR] [--host 0.0.0.0] [--no-browser]
+luobo [--port 8080] [--data DIR] [--host 0.0.0.0] [--no-browser] [文件...]
   -p, --port N      监听端口（默认 8080；被占用时自动在 8080~8099 内找空闲端口）
   -d, --data DIR    数据目录（默认：程序同目录/Luobo）
   -H, --host ADDR   监听地址（默认 0.0.0.0）
       --no-browser  不自动打开浏览器
+      文件...        直接把文件投进传输板（「打开方式」/右键发送用）
+      --register    注册系统「打开方式」与右键菜单（仅当前用户，可重复执行）
+      --unregister  移除上面的注册
   -h, --help        帮助
 ```
+
+## 用系统右键 / 打开方式发送
+
+注册一次即可（只写当前用户，不需要管理员权限，也不写 Program Files）：
+
+```bash
+# Windows
+LuoboKuaichuan.exe --register
+# Linux（AppImage 也可以直接这样注册，Exec 会指向 .AppImage 本身）
+./萝卜快传-1.1.0-linux-x86_64.AppImage --register
+
+# 想撤销时
+LuoboKuaichuan.exe --unregister
+./萝卜快传-1.1.0-linux-x86_64.AppImage --unregister
+```
+
+注册后：
+
+- **Windows**：任意文件右键 →「用萝卜快传发送」（Windows 11 收在「显示更多选项」里）；
+  或右键 →「打开方式」→ 萝卜快传（对应 `HKCU\Software\Classes\Applications\LuoboKuaichuan.exe`）。
+- **Linux**：右键 →「打开方式」→ 萝卜快传；列表里没有时选「其他应用」再挑一次
+  （对应 `~/.local/share/applications/luobo-kuaichuan.desktop`，`Exec` 带 `%F`）。
+
+点下去之后的行为：
+
+- 萝卜快传**已经在运行**（同一数据目录）→ 文件直接投进它的传输板，其它设备 1~2 秒内就能看到并下载，同时自动打开网页；
+- **没在运行** → 先起服务、把文件收进传输板，再打开网页；
+- 也可以纯命令行发：`luobo --data DIR 文件1 文件2`（多个文件/大文件都会分片上传）。
+
+> 注意：注册里写的是程序当前路径，移动或改名 exe / AppImage 后重新执行一次 `--register` 即可。
 
 ## 构建
 
@@ -108,11 +141,16 @@ APPIMAGE_EXTRACT_AND_RUN=1 ./LuoboKuaichuan-x86_64.AppImage
 - `src/main.cpp`：HTTP 服务（httplib::Server）+ 与安卓端字段完全一致的 API + 静态网页内嵌 + 局域网地址枚举 +
   自动开浏览器 + `--data/--port` + `/api/shutdown`（仅 127.0.0.1，网页上的「退出服务」用它）。
 - `src/board.cpp`：共享传输板（与安卓 `BoardRepository` 行为对齐：board.json 原子写、文件完成后改回原始名、
-  重名加序号、接收中条目用 `<id>_<文件名>` 临时落盘）。
+  重名加序号、接收中条目用 `<文件名>.tmp` 临时落盘，文件夹包收完自动解包）。
 - `src/qr.cpp`：二维码 SVG 生成（qrcodegen），页面里直接 `<img src="/api/qr.svg?data=...">`。
 - 文件下载使用 httplib 的 Range 自动切片能力，`?download=1` 强制附件下载。
 - 单实例与端口：`.luobo.lock` 用非阻塞排他锁防止同目录多开；端口被占用时自动向后尝试 20 个端口，
   并把实际端口写进 `.luobo.port`，重复双击会直接打开已运行实例的网页。
+- 「打开方式」链路：带文件启动时先抢 `.luobo.lock`——抢不到说明已有实例，直接把文件按分片上传接口
+  投进它的传输板（复用同一套 HTTP API，不走第二份实现）；抢到了就自己起服务，再用本机 HTTP 上传一遍。
+- 系统集成：Windows 写 `HKCU\Software\Classes\Applications\LuoboKuaichuan.exe`（打开方式）与
+  `HKCU\Software\Classes\*\shell\LuoboKuaichuan`（右键菜单）；Linux 写
+  `~/.local/share/applications/luobo-kuaichuan.desktop`（`Exec="<绝对路径>" %F`，AppImage 下指向 `.AppImage`）。
 - httplib 默认开启 `SO_REUSEPORT`（会让两个进程同时监听同一端口），这里显式改为只用 `SO_REUSEADDR`。
 - 全部文件路径使用 `std::filesystem::path`（Windows 端通过 `GetModuleFileNameW` + UTF-8 转换），
   安装/数据目录包含中文、空格也能正常工作。
@@ -129,4 +167,6 @@ APPIMAGE_EXTRACT_AND_RUN=1 ./LuoboKuaichuan-x86_64.AppImage
 - 中文数据目录实测通过（`--data /tmp/中文路径测试`：落盘、board.json、上传均正常）；
 - 端口占用自动切换实测（两个不同数据目录同时启动 → 8080/8081 分开监听）；
 - 单实例实测（同一数据目录再次启动 → 直接退出并打开已运行实例网页）。
+- 「打开方式」链路实测（Linux）：已运行实例 + 第二次带文件启动 → 文件（含中文名、2.5 MB）直接进板；
+  无实例时带文件启动 → 自起服务并收下，网页提示可见。
 - Windows exe 为交叉编译产物，需在 Windows 上实跑确认（首次启动的防火墙提示选择「允许访问」）。

@@ -146,7 +146,9 @@ class LuoboHttpServer(
             "chunkSize" to AppConfig.CHUNK_SIZE,
             "bigFileThreshold" to AppConfig.BIG_FILE_THRESHOLD,
             "storagePath" to storagePath(),
-            "features" to listOf("text", "file", "chunked-upload", "range-download", "qr", "shared-board"),
+            "features" to listOf(
+                "text", "file", "folder", "chunked-upload", "range-download", "qr", "shared-board"
+            ),
             "uptimeSeconds" to (System.currentTimeMillis() - startedAt) / 1000L
         )
     }
@@ -270,7 +272,7 @@ class LuoboHttpServer(
         }
         val item = repository.addText(
             text = text,
-            sender = body.str("sender") ?: deviceName(),
+            sender = senderFor(session, body.str("sender")),
             senderId = body.str("senderId") ?: ""
         )
         return HttpUtil.ok(
@@ -300,8 +302,9 @@ class LuoboHttpServer(
             name = name,
             size = size,
             mime = mime,
-            sender = body.str("sender") ?: deviceName(),
-            senderId = body.str("senderId") ?: ""
+            sender = senderFor(session, body.str("sender")),
+            senderId = body.str("senderId") ?: "",
+            folder = body.str("folder") ?: ""
         )
         val upload = UploadSession(item.id, item.id, file, size)
         uploads[item.id] = upload
@@ -518,6 +521,17 @@ class LuoboHttpServer(
             throw e
         }
         return block(input)
+    }
+
+    /**
+     * 发送者显示名：客户端传上来的设备/系统名，再补上局域网来源 IP，
+     * 例如「Windows · 192.168.1.7」。本机（127.0.0.1）请求不补。
+     */
+    private fun senderFor(session: IHTTPSession, requested: String?): String {
+        val base = requested?.trim().takeUnless { it.isNullOrEmpty() } ?: deviceName()
+        val ip = session.remoteIpAddress?.trim().orEmpty()
+        val local = ip.isEmpty() || ip.startsWith("127.") || ip == "::1" || ip.startsWith("::ffff:127.")
+        return if (local) base else "$base · $ip"
     }
 
     private fun contentDisposition(name: String, download: Boolean): String {

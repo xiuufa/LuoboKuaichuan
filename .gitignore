@@ -33,11 +33,20 @@ Luobo/
 desktop/dist/Luobo/
 *.log
 
+# ===== 发布目录：只提交压缩包，不提交解压出来的单文件 =====
+release/*-windows-x64/
+.trae-html-share-packages/
+
 # ===== 个人草稿 / 演示文件（不公开）=====
 hint.md
 .screenshots/
 *.pptx
 *.ppt
+
+# ===== 商务与交付文档（含双方信息，不公开）=====
+合作开发协议.pdf
+软件说明书.*
+*-源程序-*.pdf
 
 # ===== 系统 =====
 .DS_Store

@@ -1,23 +1,20 @@
-# 萝卜快传（Luobo Kuaichuan）
+# 萝卜快传
 
 > 局域网 / 热点内的**任意格式极速互传**工具：手机、电脑、浏览器通过同一块「共享传输板」收发文本与文件。
 > 不登录、不过云、不限速，打开网页就能用。
 
 ## 下载
 
-| 平台 | 文件 | 安装方式 |
-| --- | --- | --- |
-| Android 8.0+ | [萝卜快传-1.0.0.apk](release/萝卜快传-1.0.0.apk) | 下载后安装，需允许「安装未知来源应用」 |
-| Windows 10/11 x64 | [萝卜快传-1.0.0-windows-x64.zip](release/萝卜快传-1.0.0-windows-x64.zip) | 解压后双击 `LuoboKuaichuan.exe`，便携单文件 |
-| Linux x86_64 | [萝卜快传-1.0.0-linux-x86_64.AppImage](release/萝卜快传-1.0.0-linux-x86_64.AppImage) | `chmod +x` 后双击运行 |
+| 平台                | 文件                                                                            | 安装方式             |
+| ----------------- | ----------------------------------------------------------------------------- | ---------------- |
+| Android 8.0+      | [萝卜快传-1.1.0.apk](release/萝卜快传-1.1.0.apk)                                      | 下载后安装            |
+| Windows 10/11 x64 | [萝卜快传-1.1.0-windows-x64.zip](release/萝卜快传-1.1.0-windows-x64.zip)              | 解压后双击运行          |
+| Linux x86\_64     | [萝卜快传-1.1.0-linux-x86\_64.AppImage](release/萝卜快传-1.1.0-linux-x86_64.AppImage) | `chmod +x` 后双击运行 |
 
 ```bash
 # Linux：赋予执行权限并运行
-chmod +x 萝卜快传-1.0.0-linux-x86_64.AppImage
-./萝卜快传-1.0.0-linux-x86_64.AppImage
-
-# 校验下载文件（可选）
-sha256sum -c SHA256SUMS.txt
+chmod +x 萝卜快传-1.1.0-linux-x86_64.AppImage
+./萝卜快传-1.1.0-linux-x86_64.AppImage
 ```
 
 所有预编译包都在 [`release/`](release/) 目录，校验值见 [`release/SHA256SUMS.txt`](release/SHA256SUMS.txt)。
@@ -50,6 +47,9 @@ sha256sum -c SHA256SUMS.txt
 
 - **共享传输板**：所有端看到同一份列表，文本 / 任意格式文件实时同步，接收进度可见。
 - **任意格式**：不限制扩展名，单文件上限 16 GB；图片、视频、压缩包、APK、ISO、文档均可。
+- **文件夹直传**：网页端点「文件夹」或直接把文件夹拖进来，自动打包成 zip 上传，主机收完自动解包成同名文件夹（zip 保留，删除记录时一起清理）；安卓端在「+ → 发送文件夹」里选目录。
+- **访客可辨认**：网页 / 第三方客户端发来的条目会显示对方系统名与局域网 IP（如 `Windows · 192.168.1.7`）。
+- **右键直接发（桌面端）**：执行一次 `--register` 后，Windows / Linux 文件右键 →「打开方式 → 萝卜快传」即可把文件投进传输板；服务已在运行就直接进板，没运行就先起服务。
 - **分片与续传**：1 MB 分片上传，断网后从服务端 offset 继续；下载支持 HTTP Range，可暂停 / 继续。
 - **系统分享入口**：其它 App 分享文件或文字给萝卜快传即可发送；未连接电脑时自动开启本机共享。
 - **扫码连接**：App 内置扫一扫，可加入另一台主机的传输板；主机模式下会先确认关闭本机共享。
@@ -61,18 +61,18 @@ sha256sum -c SHA256SUMS.txt
 
 ## 三端形态
 
-| 端 | 角色 | 说明 |
-| --- | --- | --- |
-| Android App | 主机 / 客户端 | 开共享时是主机；扫码后是另一台主机的客户端 |
-| Windows / Linux | 主机 | 双击启动 HTTP 服务并打开浏览器；也可只作为网页端被访问 |
-| 浏览器 | 客户端 | 桌面或手机浏览器，无需安装 |
+| 端               | 角色       | 说明                             |
+| --------------- | -------- | ------------------------------ |
+| Android App     | 主机 / 客户端 | 开共享时是主机；扫码后是另一台主机的客户端          |
+| Windows / Linux | 主机       | 双击启动 HTTP 服务并打开浏览器；也可只作为网页端被访问 |
+| 浏览器             | 客户端      | 桌面或手机浏览器，无需安装                  |
 
 ## 架构
 
 ```
-Android App（主机 / 客户端） ─┐
+Android App（主机 / 客户端）  ─┐
 Windows / Linux（主机）      ─┼── HTTP API ── 共享传输板（board.json）
-浏览器（客户端）             ─┘                 └─ 文件存储（Luobo/）
+浏览器（客户端）              ─┘                  └─ 文件存储（Luobo/）
 ```
 
 - **单一数据源**：传输板是唯一状态，网页、App、外部 API 读写同一份数据。
@@ -80,62 +80,6 @@ Windows / Linux（主机）      ─┼── HTTP API ── 共享传输板（
 - **无数据库、无云端**：一个进程、一个端口、一块板；文件直接落到本机目录。
 
 协议与字段详见 [docs/API.md](docs/API.md)；桌面端细节见 [docs/DESKTOP.md](docs/DESKTOP.md)。
-
-## 构建
-
-### Android
-
-```bash
-# 需要 JDK 17+、Android SDK（compileSdk 37）
-./gradlew :app:assembleRelease
-# 产物：app/build/outputs/apk/release/app-release-unsigned.apk
-# 使用你自己的 keystore 签名后再分发
-```
-
-调试安装：
-
-```bash
-./gradlew :app:assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-```
-
-单元测试：
-
-```bash
-./gradlew :app:testDebugUnitTest
-```
-
-### Windows（交叉编译）
-
-需要 [zig](https://ziglang.org/) 0.13+、Python 3 + Pillow：
-
-```bash
-cd desktop
-ZIG=/path/to/zig bash tools/build_windows.sh
-# 产物：desktop/dist/LuoboKuaichuan.exe（无控制台窗口，单文件便携）
-```
-
-首次运行如出现 Windows 防火墙提示，请选择「允许访问」，否则局域网设备无法连接。
-
-### Linux
-
-```bash
-cd desktop
-bash tools/build_linux.sh       # 单文件二进制
-bash tools/build_appimage.sh    # AppImage 安装包
-```
-
-`build_appimage.sh` 会优先使用 `appimagetool`；没有时可用 `runtime + squashfs` 手动组装。详见 [docs/DESKTOP.md](docs/DESKTOP.md)。
-
-### 图标
-
-三端图标保持同一份源图：
-
-```bash
-python3 desktop/tools/make_icon.py   # 从 Android xxxhdpi 图标生成 PNG / ICO（含 256px）
-```
-
-桌面端构建脚本会自动把 `generated/luobo.ico` 编进 Windows exe，并把 `generated/luobo.png` 打进 AppImage。
 
 ## 目录结构
 
@@ -160,18 +104,18 @@ tools/luobo_api.py           Python 客户端与 CLI
 
 ## HTTP API（节选）
 
-| 方法 | 路径 | 说明 |
-| --- | --- | --- |
-| GET | `/api/info` | 主机信息、设备名、地址、上限 |
-| GET | `/api/list?since=N` | 传输板列表（含进度） |
-| POST | `/api/text` | 发送文本 |
-| POST | `/api/upload/init` | 初始化文件上传 |
-| PUT | `/api/upload/{id}?offset=N` | 上传分片（可续传） |
-| POST | `/api/upload/{id}/complete` | 完成上传 |
-| GET | `/api/file/{id}` | 下载文件（支持 Range） |
-| DELETE | `/api/item/{id}` | 删除条目 |
-| POST | `/api/clear` | 清空传输板 |
-| POST | `/api/shutdown` | 退出桌面端服务（仅本机） |
+| 方法     | 路径                          | 说明             |
+| ------ | --------------------------- | -------------- |
+| GET    | `/api/info`                 | 主机信息、设备名、地址、上限 |
+| GET    | `/api/list?since=N`         | 传输板列表（含进度）     |
+| POST   | `/api/text`                 | 发送文本           |
+| POST   | `/api/upload/init`          | 初始化文件上传        |
+| PUT    | `/api/upload/{id}?offset=N` | 上传分片（可续传）      |
+| POST   | `/api/upload/{id}/complete` | 完成上传           |
+| GET    | `/api/file/{id}`            | 下载文件（支持 Range） |
+| DELETE | `/api/item/{id}`            | 删除条目           |
+| POST   | `/api/clear`                | 清空传输板          |
+| POST   | `/api/shutdown`             | 退出桌面端服务（仅本机）   |
 
 完整字段与示例见 [docs/API.md](docs/API.md)。Python 示例：
 
@@ -188,12 +132,15 @@ client.upload_file("./report.pdf", sender="python")
 - **只在局域网内通信**：不经过云端，不需要账号，不收集手机号 / 邮箱。
 - **文件留在本机**：Android 写入 `内部存储/Luobo`；桌面端写入指定数据目录。
 - **随时停止**：关闭共享或退出服务即释放端口；桌面端支持优雅关闭。
-- **签名说明**：`release/` 中的 APK 由发布者签名；从源码构建的 APK 默认未签名。
+- **签名说明**：`release/` 中的 APK 由发布者用 `lobo-release.jks`（CN=Luobo Kuaichuan，别名 `lobo`）签名，
+  密钥文件不随仓库分发；从源码构建的 APK 默认未签名。
+  本次重新打包更换过签名密钥，**手机上如果装过旧签名的** **`1.0.0`** **测试包，请先卸载再安装**，
+  否则会提示签名不一致。
 
 ## 兼容性
 
 - Android 8.0 及以上（minSdk 26）。
-- Windows 10 / 11 x64；Linux x86_64（AppImage）。
+- Windows 10 / 11 x64；Linux x86\_64（AppImage）。
 - 现代浏览器（Chrome / Edge / Firefox / Safari）。
 - 手机热点、家庭路由器、公司局域网均可；跨网段或开启 AP 隔离时可能无法互访。
 

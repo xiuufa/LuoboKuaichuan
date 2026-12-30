@@ -5,7 +5,7 @@
  *   GET    /api/info                         本机信息
  *   GET    /api/list                         传输板列表（轮询）
  *   POST   /api/text                         发送文本
- *   POST   /api/upload/init                  初始化文件上传
+ *   POST   /api/upload/init                  初始化文件上传（folder 非空表示文件夹包）
  *   PUT    /api/upload/{id}?offset=N         分片上传原始字节
  *   POST   /api/upload/{id}/complete         完成上传（服务端收满会自动完成，此步幂等）
  *   DELETE /api/upload/{id}                  取消上传
@@ -14,13 +14,27 @@
  *   GET    /api/file/{id}?download=1         下载文件（支持 Range）
  *   GET    /api/qr.svg?data=...              二维码
  *
+ * 文件夹：浏览器把文件夹打成一个 store（不压缩）zip 上传，主机在收完后自动解包。
  * 无任何外网依赖。
  */
 (function () {
   'use strict';
 
   // ------------------------------------------------------------------ 常量
-  var BROWSER_SENDER = '网页访客';
+  /** 网络访客的系统名；服务端会在后面补上来访 IP，最终显示成「Windows · 192.168.1.7」。 */
+  var BROWSER_SENDER = detectPlatform();
+
+  function detectPlatform() {
+    var ua = (navigator && navigator.userAgent) || '';
+    if (/Android/i.test(ua)) return 'Android';
+    if (/iPhone|iPad|iPod/i.test(ua)) return 'iOS';
+    if (/Windows/i.test(ua)) return 'Windows';
+    if (/Mac OS X|Macintosh/i.test(ua)) return 'macOS';
+    if (/CrOS/i.test(ua)) return 'ChromeOS';
+    if (/Linux/i.test(ua)) return 'Linux';
+    return '网页访客';
+  }
+
   var SENDER_ID = (function () {
     try {
       var key = 'luobo_sender_id';
@@ -291,7 +305,9 @@
 
     var badge = document.createElement('span');
     badge.className = 'badge';
-    badge.textContent = item.kind === 'text' ? '文本' : (extOf(item.name) || '文件');
+    badge.textContent = item.kind === 'text'
+      ? '文本'
+      : (item.folder ? '文件夹' : (extOf(item.name) || '文件'));
     row.appendChild(badge);
 
     var main = document.createElement('div');
@@ -479,8 +495,9 @@
   }
 
   function sendClipboard() {
-    if (!navigator.clipboard || !navigator.clipboard.readText) {
-      toast('当前浏览器不允许读取剪贴板，请直接粘贴到输入框');
+    if (!navigator.clipboard || !navigator.clipboard.readText || !window.isSecureContext) {
+      // http 页面不是安全上下文，浏览器不提供剪贴板读取；改用页面上的 Ctrl+V 粘贴
+      toast('请按 Ctrl+V：文字会进输入框，图片会直接上传');
       el('textInput').focus();
       return;
     }
@@ -498,8 +515,339 @@
         return refreshBoard(true);
       });
     }).catch(function () {
-      toast('浏览器不允许读取剪贴板，请直接粘贴到输入框');
+      toast('浏览器不允许读取剪贴板，请按 Ctrl+V 粘贴');
       el('textInput').focus();
+    });
+  }
+
+  // ------------------------------------------------------------------ 文件夹：本地打包成 zip
+  // 浏览器拿不到「文件夹」这种上传对象，这里把文件夹打成一个 store（不压缩）zip 再按普通文件上传，
+  // 主机收完会自动解包成同名文件夹。store 模式三端都不需要引入压缩库，且省掉压缩的 CPU 开销。
+  var FOLDER_ZIP_LIMIT = 0xFFFF0000;  // 4GB（zip32 上限）
+
+  var CRC_TABLE = (function () {
+    var table = new Uint32Array(256);
+    for (var n = 0; n < 256; n++) {
+      var c = n;
+      for (var k = 0; k < 8; k++) c = (c & 1) ? ((0xEDB88320 ^ (c >>> 1)) >>> 0) : (c >>> 1);
+      table[n] = c >>> 0;
+    }
+    return table;
+  })();
+
+  function crc32Update(crc, bytes) {
+    var c = (crc ^ 0xFFFFFFFF) >>> 0;
+    for (var i = 0; i < bytes.length; i++) {
+      c = (CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8)) >>> 0;
+    }
+    return (c ^ 0xFFFFFFFF) >>> 0;
+  }
+
+  function writeU16(bytes, offset, value) {
+    bytes[offset] = value & 0xFF;
+    bytes[offset + 1] = (value >>> 8) & 0xFF;
+  }
+
+  function writeU32(bytes, offset, value) {
+    bytes[offset] = value & 0xFF;
+    bytes[offset + 1] = (value >>> 8) & 0xFF;
+    bytes[offset + 2] = (value >>> 16) & 0xFF;
+    bytes[offset + 3] = (value >>> 24) & 0xFF;
+  }
+
+  function dosDateTime(date) {
+    var d = date && !isNaN(date.getTime()) ? date : new Date();
+    var year = Math.max(1980, d.getFullYear());
+    return {
+      time: ((d.getHours() & 0x1F) << 11) | ((d.getMinutes() & 0x3F) << 5) | ((d.getSeconds() >> 1) & 0x1F),
+      date: (((year - 1980) & 0x7F) << 9) | (((d.getMonth() + 1) & 0x0F) << 5) | (d.getDate() & 0x1F)
+    };
+  }
+
+  function buildLocalHeader(entry) {
+    var bytes = new Uint8Array(30 + entry.nameBytes.length);
+    var dt = dosDateTime(entry.date);
+    writeU32(bytes, 0, 0x04034B50);
+    writeU16(bytes, 4, 20);          // 解压所需版本 2.0
+    writeU16(bytes, 6, 0x0800);      // 文件名使用 UTF-8
+    writeU16(bytes, 8, 0);           // 压缩方法：store
+    writeU16(bytes, 10, dt.time);
+    writeU16(bytes, 12, dt.date);
+    writeU32(bytes, 14, entry.crc);
+    writeU32(bytes, 18, entry.size);
+    writeU32(bytes, 22, entry.size);
+    writeU16(bytes, 26, entry.nameBytes.length);
+    writeU16(bytes, 28, 0);
+    bytes.set(entry.nameBytes, 30);
+    return bytes;
+  }
+
+  function buildCentralEntry(entry) {
+    var bytes = new Uint8Array(46 + entry.nameBytes.length);
+    var dt = dosDateTime(entry.date);
+    writeU32(bytes, 0, 0x02014B50);
+    writeU16(bytes, 4, 20);
+    writeU16(bytes, 6, 20);
+    writeU16(bytes, 8, 0x0800);
+    writeU16(bytes, 10, 0);
+    writeU16(bytes, 12, dt.time);
+    writeU16(bytes, 14, dt.date);
+    writeU32(bytes, 16, entry.crc);
+    writeU32(bytes, 20, entry.size);
+    writeU32(bytes, 24, entry.size);
+    writeU16(bytes, 28, entry.nameBytes.length);
+    writeU32(bytes, 42, entry.offset);
+    bytes.set(entry.nameBytes, 46);
+    return bytes;
+  }
+
+  function buildEocd(count, cdSize, cdOffset) {
+    var bytes = new Uint8Array(22);
+    writeU32(bytes, 0, 0x06054B50);
+    writeU16(bytes, 8, count);
+    writeU16(bytes, 10, count);
+    writeU32(bytes, 12, cdSize);
+    writeU32(bytes, 16, cdOffset);
+    return bytes;
+  }
+
+  /** 把若干段（File 切片 / 头部字节）拼成一个可按区间读取的虚拟文件。 */
+  function makePartReader(parts) {
+    var starts = [];
+    var total = 0;
+    parts.forEach(function (part) {
+      starts.push(total);
+      total += part.size !== undefined ? part.size : part.byteLength;
+    });
+    return function (start, end) {
+      var chunks = [];
+      for (var i = 0; i < parts.length; i++) {
+        var partStart = starts[i];
+        var partEnd = i + 1 < parts.length ? starts[i + 1] : total;
+        if (partEnd <= start) continue;
+        if (partStart >= end) break;
+        var from = Math.max(start, partStart) - partStart;
+        var to = Math.min(end, partEnd) - partStart;
+        var part = parts[i];
+        if (part.size !== undefined) {
+          chunks.push(part.slice(from, to));       // File / Blob
+        } else {
+          chunks.push(part.subarray(from, to));    // Uint8Array
+        }
+      }
+      return new Blob(chunks);
+    };
+  }
+
+  /** entries: [{ file: File, path: '相对文件夹的路径' }]；返回 { size, slice }。 */
+  function buildFolderZip(entries) {
+    return new Promise(function (resolve, reject) {
+      var encoder = new TextEncoder();
+      var list = [];
+      var total = 0;
+      for (var i = 0; i < entries.length; i++) {
+        var item = entries[i];
+        var nameBytes = encoder.encode(String(item.path).replace(/\\/g, '/'));
+        var size = item.file.size;
+        if (size > 0xFFFFFFFF) {
+          reject(new Error('单个文件超过 4GB'));
+          return;
+        }
+        total += 30 + nameBytes.length + size;
+        list.push({
+          file: item.file,
+          nameBytes: nameBytes,
+          size: size,
+          crc: 0,
+          offset: 0,
+          date: new Date(item.file.lastModified || Date.now())
+        });
+      }
+      if (total > FOLDER_ZIP_LIMIT) {
+        reject(new Error('文件夹超过 4GB，请分批发送'));
+        return;
+      }
+
+      // 第一遍：算每个文件的 CRC32（zip 头必须先写好它，不能一边传一边算）
+      var index = 0;
+      (function nextEntry() {
+        if (index >= list.length) {
+          assemble();
+          return;
+        }
+        var entry = list[index];
+        var crc = 0;
+        var pos = 0;
+        (function step() {
+          if (pos >= entry.size) {
+            entry.crc = crc;
+            index++;
+            nextEntry();
+            return;
+          }
+          var end = Math.min(pos + 1024 * 1024, entry.size);
+          entry.file.slice(pos, end).arrayBuffer().then(function (buffer) {
+            crc = crc32Update(crc, new Uint8Array(buffer));
+            pos = end;
+            step();
+          }).catch(reject);
+        })();
+      })();
+
+      function assemble() {
+        var parts = [];
+        var offset = 0;
+        list.forEach(function (entry) {
+          entry.offset = offset;
+          var local = buildLocalHeader(entry);
+          parts.push(local);
+          offset += local.length;
+          if (entry.size > 0) {
+            parts.push(entry.file.slice(0, entry.size));
+            offset += entry.size;
+          }
+        });
+        var cdOffset = offset;
+        var cdSize = 0;
+        list.forEach(function (entry) {
+          var cd = buildCentralEntry(entry);
+          parts.push(cd);
+          cdSize += cd.length;
+        });
+        parts.push(buildEocd(list.length, cdSize, cdOffset));
+        resolve({ size: offset + cdSize + 22, slice: makePartReader(parts) });
+      }
+    });
+  }
+
+  function enqueueFolderZip(folderName, entries) {
+    if (!entries || !entries.length) {
+      toast('「' + folderName + '」是空文件夹，已跳过');
+      return;
+    }
+    toast('正在打包「' + folderName + '」，共 ' + entries.length + ' 个文件…');
+    buildFolderZip(entries).then(function (zip) {
+      state.tasks.push({
+        id: 't' + (++state.taskSeq),
+        file: null,
+        slice: zip.slice,
+        folder: folderName,
+        name: folderName + '.zip',
+        size: zip.size,
+        mime: 'application/zip',
+        state: 'queued',
+        sent: 0,
+        displaySent: 0,
+        uploadId: null,
+        itemId: null,
+        chunkSize: 0,
+        error: null,
+        xhr: null
+      });
+      toast('「' + folderName + '」已打包，开始上传');
+      renderQueue();
+      pump();
+    }).catch(function (error) {
+      toast('打包失败：' + ((error && error.message) || error));
+    });
+  }
+
+  function readDirEntries(dirEntry) {
+    var reader = dirEntry.createReader();
+    var all = [];
+    return new Promise(function (resolve, reject) {
+      (function read() {
+        reader.readEntries(function (batch) {
+          if (!batch.length) {
+            resolve(all);
+            return;
+          }
+          for (var i = 0; i < batch.length; i++) all.push(batch[i]);
+          read();
+        }, reject);
+      })();
+    });
+  }
+
+  function walkEntry(entry, path, out) {
+    if (entry.isFile) {
+      return new Promise(function (resolve) {
+        entry.file(function (file) {
+          out.push({ file: file, path: path });
+          resolve();
+        }, function () {
+          resolve();
+        });
+      });
+    }
+    if (!entry.isDirectory) return Promise.resolve();
+    return readDirEntries(entry).then(function (children) {
+      var chain = Promise.resolve();
+      children.forEach(function (child) {
+        chain = chain.then(function () { return walkEntry(child, path + '/' + child.name, out); });
+      });
+      return chain;
+    });
+  }
+
+  /** 递归收集一个文件夹下的所有文件（路径相对文件夹根）。 */
+  function readFolderFiles(dirEntry) {
+    var out = [];
+    return readDirEntries(dirEntry).then(function (children) {
+      var chain = Promise.resolve();
+      children.forEach(function (child) {
+        chain = chain.then(function () { return walkEntry(child, child.name, out); });
+      });
+      return chain;
+    }).then(function () {
+      return out;
+    });
+  }
+
+  /** 拖拽：文件夹打包上传，普通文件直接入队。 */
+  function handleDrop(dataTransfer) {
+    var items = dataTransfer.items;
+    var entries = null;
+    if (items && items.length) {
+      entries = [];
+      for (var i = 0; i < items.length; i++) {
+        if (items[i].kind !== 'file') continue;
+        var entry = items[i].webkitGetAsEntry ? items[i].webkitGetAsEntry() : null;
+        if (!entry) {
+          entries = null;
+          break;
+        }
+        entries.push(entry);
+      }
+    }
+    if (!entries) {
+      if (dataTransfer.files && dataTransfer.files.length) enqueueFiles(dataTransfer.files);
+      return;
+    }
+    var plainFiles = [];
+    var chain = Promise.resolve();
+    entries.forEach(function (entry) {
+      if (entry.isDirectory) {
+        chain = chain.then(function () {
+          return readFolderFiles(entry).then(function (files) {
+            enqueueFolderZip(entry.name, files);
+          });
+        });
+      } else if (entry.isFile) {
+        chain = chain.then(function () {
+          return new Promise(function (resolve) {
+            entry.file(function (file) {
+              plainFiles.push(file);
+              resolve();
+            }, function () {
+              resolve();
+            });
+          });
+        });
+      }
+    });
+    chain.then(function () {
+      if (plainFiles.length) enqueueFiles(plainFiles);
     });
   }
 
@@ -527,21 +875,7 @@
         toast('「' + file.name + '」超过单文件上限 ' + formatSize(maxBytes));
         continue;
       }
-      state.tasks.push({
-        id: 't' + (++state.taskSeq),
-        file: file,
-        name: file.name || '未命名文件',
-        size: file.size,
-        mime: file.type || '',
-        state: 'queued',
-        sent: 0,
-        displaySent: 0,
-        uploadId: null,
-        itemId: null,
-        chunkSize: 0,
-        error: null,
-        xhr: null
-      });
+      state.tasks.push(makeFileTask(file));
       added++;
     }
     if (added > 0) {
@@ -549,6 +883,26 @@
       renderQueue();
       pump();
     }
+  }
+
+  function makeFileTask(file) {
+    return {
+      id: 't' + (++state.taskSeq),
+      file: file,
+      slice: function (start, end) { return file.slice(start, end); },
+      folder: '',
+      name: file.name || '未命名文件',
+      size: file.size,
+      mime: file.type || '',
+      state: 'queued',
+      sent: 0,
+      displaySent: 0,
+      uploadId: null,
+      itemId: null,
+      chunkSize: 0,
+      error: null,
+      xhr: null
+    };
   }
 
   function renderQueue() {
@@ -562,7 +916,7 @@
 
     var badge = document.createElement('span');
     badge.className = 'badge';
-    badge.textContent = '上传';
+    badge.textContent = task.folder ? '文件夹' : '上传';
     row.appendChild(badge);
 
     var main = document.createElement('div');
@@ -701,6 +1055,7 @@
           name: task.name,
           size: task.size,
           mime: task.mime,
+          folder: task.folder || '',
           sender: BROWSER_SENDER,
           senderId: SENDER_ID
         }).then(function (init) {
@@ -731,7 +1086,7 @@
     if (task.sent >= task.size) return finishTask(task);
 
     var end = Math.min(task.sent + task.chunkSize, task.size);
-    var blob = task.file.slice(task.sent, end);
+    var blob = task.slice(task.sent, end);
     return putChunk(task, blob, task.sent).then(function (result) {
       task.sent = result.received;
       task.displaySent = result.received;
@@ -830,6 +1185,72 @@
     renderQueue();
   }
 
+  // ------------------------------------------------------------------ 剪贴板
+  // http 页面拿不到 navigator.clipboard，但 paste 事件本身可用：文本进输入框，
+  // 图片 / 复制的文件直接进上传队列（截图、复制文件都能直接粘进来传）。
+  /** 浏览器给剪贴板图片用的通用名，命中就按粘贴时间重新命名。 */
+  var PASTE_NAME_RE = /^(image|blob|untitled|clipboard|pasted)([-_. ]?\d+)?(\.[a-z0-9]+)?$/i;
+
+  var PASTE_EXT_BY_MIME = {
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/gif': 'gif',
+    'image/webp': 'webp',
+    'image/bmp': 'bmp',
+    'image/svg+xml': 'svg',
+    'image/tiff': 'tiff',
+    'text/html': 'html',
+    'text/plain': 'txt'
+  };
+
+  function pasteStamp() {
+    var d = new Date();
+    function pad(v) { return (v < 10 ? '0' : '') + v; }
+    return String(d.getFullYear()) + pad(d.getMonth() + 1) + pad(d.getDate()) + '-' +
+      pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds());
+  }
+
+  function pastedFileName(file, index) {
+    var name = (file.name || '').trim();
+    if (name && !PASTE_NAME_RE.test(name)) return name;
+    var type = (file.type || '').toLowerCase();
+    var ext = PASTE_EXT_BY_MIME[type];
+    if (!ext) {
+      var slash = type.indexOf('/');
+      ext = slash > 0 ? type.slice(slash + 1).replace(/^x-/, '').replace(/[^a-z0-9]/g, '') : '';
+    }
+    return '粘贴-' + pasteStamp() + (index > 0 ? '-' + (index + 1) : '') + (ext ? '.' + ext : '');
+  }
+
+  /** File 的 name 是只读的，需要改名时用同内容重新包一层（不会真正拷贝数据）。 */
+  function normalizePastedFile(file, index) {
+    var name = pastedFileName(file, index);
+    if (name === file.name) return file;
+    try {
+      return new File([file], name, { type: file.type || '', lastModified: Date.now() });
+    } catch (e) {
+      return file;
+    }
+  }
+
+  /** 从剪贴板事件里取出图片 / 文件；没有则返回空数组。 */
+  function collectClipboardFiles(data) {
+    var files = [];
+    var items = data.items || [];
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].kind !== 'file') continue;
+      var file = items[i].getAsFile ? items[i].getAsFile() : null;
+      if (file && file.size > 0) files.push(normalizePastedFile(file, files.length));
+    }
+    if (!files.length && data.files && data.files.length) {
+      for (var j = 0; j < data.files.length; j++) {
+        var fallback = data.files[j];
+        if (fallback && fallback.size > 0) files.push(normalizePastedFile(fallback, files.length));
+      }
+    }
+    return files;
+  }
+
   // ------------------------------------------------------------------ 事件绑定
   function bindEvents() {
     el('btnRefresh').addEventListener('click', function () {
@@ -855,7 +1276,6 @@
       copyText(el('serverUrl').textContent);
     });
     el('btnSendText').addEventListener('click', sendText);
-    el('btnClipboard').addEventListener('click', sendClipboard);
     el('btnClearBoard').addEventListener('click', clearBoard);
 
     el('textInput').addEventListener('keydown', function (event) {
@@ -871,7 +1291,46 @@
       event.target.value = '';
     });
 
-    // 文件拖到页面任意位置都可以上传
+    // 选择文件夹：打包成一个 zip 上传，主机收完自动解包
+    el('folderInput').addEventListener('change', function (event) {
+      var files = Array.prototype.slice.call(event.target.files || []);
+      event.target.value = '';
+      if (!files.length) return;
+      var root = '';
+      var entries = [];
+      files.forEach(function (file) {
+        var relative = file.webkitRelativePath || file.name;
+        var parts = relative.split('/');
+        if (!root) root = parts.shift();
+        else parts.shift();
+        if (!parts.length) return;
+        entries.push({ file: file, path: parts.join('/') });
+      });
+      enqueueFolderZip(root || '文件夹', entries);
+    });
+
+    // Ctrl+V 粘贴：http 页面拿不到 navigator.clipboard，但 paste 事件可用
+    // Ctrl+V 粘贴：图片 / 复制的文件直接进上传队列，纯文本进输入框
+    document.addEventListener('paste', function (event) {
+      var data = event.clipboardData;
+      if (!data) return;
+      var files = collectClipboardFiles(data);
+      if (files.length) {
+        event.preventDefault();
+        enqueueFiles(files);
+        return;
+      }
+      var input = el('textInput');
+      if (event.target === input) return;   // 纯文本：输入框内交给浏览器原生粘贴
+      var text = data.getData('text');
+      if (!text) return;
+      event.preventDefault();
+      input.value = input.value ? input.value + text : text;
+      input.focus();
+      toast('已粘贴到输入框');
+    });
+
+    // 文件 / 文件夹拖到页面任意位置都可以上传
     var dragDepth = 0;
     ['dragenter', 'dragover'].forEach(function (name) {
       document.addEventListener(name, function (event) {
@@ -893,9 +1352,7 @@
     });
     document.addEventListener('drop', function (event) {
       event.preventDefault();
-      if (event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length) {
-        enqueueFiles(event.dataTransfer.files);
-      }
+      if (event.dataTransfer) handleDrop(event.dataTransfer);
     });
 
     // 页面整体拖拽兜底（防止浏览器直接打开文件）

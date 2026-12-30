@@ -23,7 +23,9 @@ data class BoardItem(
     /** 已接收字节数（接收中的文件用于展示进度） */
     val received: Long = 0L,
     /** 文件在主机磁盘上的实际文件名（API 不对外暴露） */
-    val fileName: String = ""
+    val fileName: String = "",
+    /** 文件夹包解包后的目录名；空表示普通文件 */
+    val folder: String = ""
 ) {
     val isText: Boolean get() = kind == KIND_TEXT
     val isFile: Boolean get() = kind == KIND_FILE
@@ -46,6 +48,7 @@ data class BoardItem(
         map["state"] = state
         map["received"] = received
         map["fileName"] = fileName
+        map["folder"] = folder
         return map
     }
 
@@ -69,7 +72,8 @@ data class BoardItem(
             createdAt = json.long("createdAt") ?: 0L,
             state = json.str("state") ?: STATE_READY,
             received = json.long("received") ?: 0L,
-            fileName = json.str("fileName") ?: ""
+            fileName = json.str("fileName") ?: "",
+            folder = json.str("folder") ?: ""
         )
     }
 }

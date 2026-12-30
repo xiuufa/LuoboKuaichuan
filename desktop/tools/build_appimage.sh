@@ -19,10 +19,11 @@ cat > "$APPDIR/LuoboKuaichuan.desktop" <<'EOF'
 Type=Application
 Name=萝卜快传
 Comment=局域网共享传输板
-Exec=luobo
+Exec=luobo %F
 Icon=luobo
 Terminal=false
 Categories=Utility;Network;FileTransfer;
+MimeType=text/plain;application/pdf;application/zip;application/octet-stream;image/png;image/jpeg;image/gif;image/webp;image/svg+xml;video/mp4;video/x-matroska;audio/mpeg;audio/ogg;application/vnd.android.package-archive;
 EOF
 cp "$APPDIR/LuoboKuaichuan.desktop" "$APPDIR/usr/share/applications/"
 

@@ -36,6 +36,7 @@ class BoardRepository(
     init {
         filesDir.mkdirs()
         load()
+        loadOrphanTemps()
     }
 
     // ==================== 读取 ====================
@@ -85,17 +86,22 @@ class BoardRepository(
     /**
      * 开始接收一个文件：创建占位条目 + 空文件，返回条目与磁盘文件。
      * 之后每次 PUT 分片调用 [appendReceived]，完成后调用 [completeFile]。
+     *
+     * [folder] 非空表示这是一个「文件夹包」（客户端把整个文件夹打成了 zip）：
+     * 收完后自动解包成同名目录，zip 也保留，删除记录时一起清理。
      */
     fun beginFile(
         name: String,
         size: Long,
         mime: String,
         sender: String,
-        senderId: String
+        senderId: String,
+        folder: String = ""
     ): Pair<BoardItem, File> = synchronized(lock) {
         val id = newId()
         val safeName = sanitizeFileName(name)
-        val diskName = "${id}_$safeName"
+        // 传输前后同名：接收中写 <原文件名>.tmp，完成后改回原名（重名才追加序号）
+        val diskName = uniqueFileName(safeName + TEMP_SUFFIX)
         val file = File(filesDir, diskName)
         file.parentFile?.mkdirs()
         file.writeBytes(ByteArray(0))
@@ -110,7 +116,8 @@ class BoardRepository(
             createdAt = System.currentTimeMillis(),
             state = BoardItem.STATE_RECEIVING,
             received = 0L,
-            fileName = diskName
+            fileName = diskName,
+            folder = if (folder.isBlank()) "" else sanitizeFileName(folder)
         )
         putAndTrim(item)
         persistLocked()
@@ -131,18 +138,31 @@ class BoardRepository(
         if (!item.isFile) return item
         if (item.state == BoardItem.STATE_READY) return item
         val received = fileOf(item)
-        val finalName = if (received != null && received.isFile) {
-            // 接收时磁盘名带 id 前缀（避免并发冲突），完成后改回用户可读的原始文件名。
+        var finalName = item.fileName
+        var finalLength = item.size
+        var folderDir = ""
+        if (received != null && received.isFile) {
+            // 文件夹包：先解包成同名目录，再保留 zip（两者同名，删除记录时一起清理）
+            if (item.folder.isNotBlank()) {
+                val dirName = uniqueDirectoryName(item.folder)
+                val dir = File(filesDir, dirName)
+                if (dir.mkdirs() && unpackZip(received, dir)) {
+                    folderDir = dirName
+                } else {
+                    dir.deleteRecursively()
+                }
+            }
+            // 接收时磁盘名带 .tmp 后缀（避免和已有文件冲突），完成后改回用户可读的原始文件名。
             val targetName = uniqueFileName(item.name)
             val target = File(filesDir, targetName)
-            if (received.renameTo(target)) targetName else received.name
-        } else {
-            item.fileName
+            finalName = if (received.renameTo(target)) targetName else received.name
+            finalLength = File(filesDir, finalName).takeIf { it.isFile }?.length() ?: finalLength
         }
         val completed = item.copy(
             state = BoardItem.STATE_READY,
-            received = if (received != null && received.isFile) received.length() else item.size,
-            fileName = finalName
+            received = finalLength,
+            fileName = finalName,
+            folder = folderDir
         )
         items[id] = completed
         version++
@@ -166,10 +186,30 @@ class BoardRepository(
         }
     }
 
+    /** 生成不冲突的目录名（同名目录/文件已存在时追加 (1)、(2)…）。 */
+    private fun uniqueDirectoryName(rawName: String): String {
+        val base = sanitizeFileName(rawName)
+        if (!File(filesDir, base).exists()) return base
+        var index = 1
+        while (true) {
+            val candidate = "$base ($index)"
+            if (!File(filesDir, candidate).exists()) return candidate
+            index++
+        }
+    }
+
+    /** 删除条目对应的磁盘内容：接收的 zip 与解包出来的目录。 */
+    private fun removeItemFiles(item: BoardItem) {
+        fileOf(item)?.delete()
+        if (item.folder.isNotBlank()) {
+            File(filesDir, item.folder).deleteRecursively()
+        }
+    }
+
     /** 接收失败/主动取消：删除占位条目与半成品文件。 */
     fun failFile(id: String): BoardItem? = synchronized(lock) {
         val item = items.remove(id) ?: return null
-        fileOf(item)?.delete()
+        removeItemFiles(item)
         version++
         persistLocked()
         item
@@ -211,26 +251,38 @@ class BoardRepository(
             LogUtils.w("BoardRepository", "再次发送拷贝文件失败: ${t.message}")
             return null
         }
-        val copy = item.copy(
+        var copy = item.copy(
             id = newId(),
             createdAt = now,
             state = BoardItem.STATE_READY,
             received = target.length(),
             fileName = copyName,
             sender = sender,
-            senderId = senderId
+            senderId = senderId,
+            folder = ""
         )
+        if (item.folder.isNotBlank()) {
+            // 「再次发送」文件夹条目：同时复制一份解包目录，语义和原来一致
+            val dirName = uniqueDirectoryName(item.folder)
+            val dir = File(filesDir, dirName)
+            copy = if (dir.mkdirs() && unpackZip(target, dir)) {
+                copy.copy(folder = dirName)
+            } else {
+                dir.deleteRecursively()
+                copy
+            }
+        }
         putAndTrim(copy)
         persistLocked()
         copy
     }
 
-    /** 删除条目对应的原文件，但保留记录（记录标记为失败/文件已删除）。 */
+    /** 删除条目对应的原文件（zip 与解包目录），但保留记录（记录标记为失败/文件已删除）。 */
     fun deleteFileOnly(id: String): Boolean = synchronized(lock) {
         val item = items[id] ?: return false
         if (!item.isFile) return false
-        fileOf(item)?.delete()
-        items[id] = item.copy(state = BoardItem.STATE_FAILED)
+        removeItemFiles(item)
+        items[id] = item.copy(state = BoardItem.STATE_FAILED, folder = "")
         version++
         persistLocked()
         true
@@ -240,7 +292,7 @@ class BoardRepository(
 
     fun delete(id: String): Boolean = synchronized(lock) {
         val item = items.remove(id) ?: return false
-        fileOf(item)?.delete()
+        removeItemFiles(item)
         version++
         persistLocked()
         true
@@ -249,7 +301,7 @@ class BoardRepository(
     fun clear(): List<BoardItem> = synchronized(lock) {
         val removed = items.values.toList()
         items.clear()
-        removed.forEach { fileOf(it)?.delete() }
+        removed.forEach { removeItemFiles(it) }
         version++
         persistLocked()
         removed
@@ -265,7 +317,7 @@ class BoardRepository(
         while (items.size > maxItems) {
             val oldestKey = items.keys.firstOrNull() ?: break
             val oldest = items.remove(oldestKey) ?: break
-            fileOf(oldest)?.delete()
+            removeItemFiles(oldest)
         }
     }
 
@@ -327,6 +379,92 @@ class BoardRepository(
             }
         } catch (t: Throwable) {
             LogUtils.w("BoardRepository", "读取传输板失败，忽略旧数据: ${t.message}")
+        }
+    }
+
+    /**
+     * 把上次异常退出留下的临时文件夹包（`xxx.zip.tmp`）加载进传输板。
+     *
+     * 这些文件是接收中断的残留：没有对应条目就一直躺在保存目录里，越积越大。
+     * 加载成「失败」条目后，用户可以在传输板里直接删除。
+     */
+    private fun loadOrphanTemps() {
+        val referenced = items.values.map { it.fileName }.filter { it.isNotEmpty() }.toHashSet()
+        val orphans = filesDir.listFiles()?.filter { file ->
+            file.isFile && file.name.endsWith(TEMP_FOLDER_SUFFIX) && file.name !in referenced
+        } ?: return
+        if (orphans.isEmpty()) return
+        for (file in orphans.sortedBy { it.lastModified() }) {
+            val display = file.name.removeSuffix(TEMP_SUFFIX).ifBlank { file.name }
+            val item = BoardItem(
+                id = newId(),
+                kind = BoardItem.KIND_FILE,
+                name = display,
+                size = file.length(),
+                mime = "application/zip",
+                sender = "本机残留",
+                createdAt = file.lastModified(),
+                state = BoardItem.STATE_FAILED,
+                received = 0L,
+                fileName = file.name
+            )
+            items[item.id] = item
+        }
+        version++
+        persistLocked()
+    }
+
+    companion object {
+        /** 接收中的文件统一用这个后缀落盘，完成后去掉。 */
+        const val TEMP_SUFFIX = ".tmp"
+
+        /** 文件夹包在接收中的临时 zip 后缀（`文件夹名.zip.tmp`）。 */
+        const val TEMP_FOLDER_SUFFIX = ".zip$TEMP_SUFFIX"
+
+        /**
+         * 把（store 模式的）zip 解包到 [targetDir]，返回是否至少解出一个文件。
+         * 拒绝 `..`、绝对路径等越界条目（zip slip）。
+         */
+        fun unpackZip(zipFile: File, targetDir: File): Boolean {
+            var count = 0
+            return try {
+                java.util.zip.ZipFile(zipFile).use { zip ->
+                    val entries = zip.entries()
+                    val root = targetDir.canonicalPath
+                    while (entries.hasMoreElements()) {
+                        val entry = entries.nextElement()
+                        if (entry.isDirectory) continue
+                        val relative = safeEntryPath(entry.name) ?: continue
+                        val out = File(targetDir, relative)
+                        val parent = out.parentFile ?: continue
+                        if (!parent.canonicalPath.startsWith(root)) continue
+                        parent.mkdirs()
+                        zip.getInputStream(entry).use { input ->
+                            out.outputStream().use { output -> input.copyTo(output, 256 * 1024) }
+                        }
+                        count++
+                    }
+                }
+                count > 0
+            } catch (t: Throwable) {
+                LogUtils.w("BoardRepository", "解包失败 ${zipFile.name}: ${t.message}")
+                false
+            }
+        }
+
+        /** zip 条目路径 → 安全的相对路径；越界返回 null。 */
+        private fun safeEntryPath(raw: String): String? {
+            val parts = raw.replace('\\', '/').split('/')
+            val safe = ArrayList<String>(parts.size)
+            for (part in parts) {
+                when {
+                    part.isEmpty() || part == "." -> continue
+                    part == ".." -> return null
+                    part.length >= 2 && part[1] == ':' -> return null
+                    else -> safe.add(part)
+                }
+            }
+            return safe.takeIf { it.isNotEmpty() }?.joinToString("/")
         }
     }
 }

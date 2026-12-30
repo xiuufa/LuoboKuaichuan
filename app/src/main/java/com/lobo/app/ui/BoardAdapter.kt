@@ -114,7 +114,11 @@ class BoardAdapter(
             binding.cardContent.setOnClickListener { listener.onTextClick(item) }
             binding.cardContent.setOnLongClickListener { listener.onItemLongClick(item) }
         } else {
-            binding.tvBadge.text = fileBadge(item.name)
+            binding.tvBadge.text = if (item.folder.isNotBlank()) {
+                binding.root.context.getString(R.string.badge_folder)
+            } else {
+                fileBadge(item.name)
+            }
             binding.tvTitle.text = item.name
             binding.tvTitle.maxLines = 3
             binding.tvMeta.text = buildString {
@@ -161,7 +165,11 @@ class BoardAdapter(
         holder.currentRow = BoardRow.Task(task)
         holder.swipeLayout.closeActionsImmediately()
         holder.swipeLayout.swipeEnabled = false
-        binding.tvBadge.text = fileBadge(task.name)
+        binding.tvBadge.text = if (task.folder.isNotBlank()) {
+            context.getString(R.string.badge_folder)
+        } else {
+            fileBadge(task.name)
+        }
         binding.tvTitle.text = task.name
         binding.tvTitle.maxLines = 2
         binding.tvMeta.text = when (task.state) {

@@ -19,14 +19,18 @@ import android.provider.DocumentsContract
 import android.provider.Settings
 import android.text.SpannableStringBuilder
 import android.text.Spanned
+import android.text.method.LinkMovementMethod
 import android.text.style.ForegroundColorSpan
+import android.text.util.Linkify
 import android.view.Gravity
 import android.view.Menu
 import android.view.MenuItem
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.PopupMenu
@@ -56,6 +60,8 @@ import android.os.PowerManager
 import com.lobo.app.data.BoardClient
 import com.lobo.app.notify.TransferNotifier
 import com.lobo.app.data.BoardItem
+import com.lobo.app.data.BoardRepository
+import com.lobo.app.data.FolderPacker
 import com.lobo.app.data.SettingsStore
 import com.lobo.app.data.Uploader
 import com.lobo.app.data.UriUploadSource
@@ -260,6 +266,11 @@ class MainActivity : AppCompatActivity(), BoardAdapter.Listener {
         binding.btnSend.setOnClickListener { sendInput() }
         binding.btnAttach.setOnClickListener {
             if (client == null) toast(R.string.no_target) else pickFiles.launch(arrayOf("*/*"))
+        }
+        // 长按「＋」：选择文件夹发送（长按的轻震动由系统 LONG_PRESS 触发，不再额外叠加）
+        binding.btnAttach.setOnLongClickListener {
+            requestFolderPick()
+            true
         }
         binding.btnDisconnect.setOnClickListener { disconnectRemote() }
         binding.etInput.setOnFocusChangeListener { _, hasFocus ->
@@ -694,6 +705,10 @@ class MainActivity : AppCompatActivity(), BoardAdapter.Listener {
         if (!uris.isNullOrEmpty()) addSources(uris)
     }
 
+    private val pickFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) addFolderSource(uri)
+    }
+
     private fun addSources(uris: List<Uri>) {
         if (client == null) {
             toast(R.string.no_target)
@@ -714,6 +729,31 @@ class MainActivity : AppCompatActivity(), BoardAdapter.Listener {
             }
             uploader.enqueueAll(sources)
             toast(R.string.pending_files_added)
+            renderBoard()
+        }
+    }
+
+    /** 选择文件夹发送：后台打包成 zip 再走普通上传，主机收完会自动解包成同名文件夹。 */
+    private fun addFolderSource(treeUri: Uri) {
+        if (client == null) {
+            toast(R.string.no_target)
+            return
+        }
+        runCatching {
+            contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        toast(R.string.folder_packing)
+        lifecycleScope.launch {
+            val source = withContext(Dispatchers.IO) {
+                runCatching { FolderPacker.pack(this@MainActivity, treeUri) }.getOrNull()
+            }
+            if (source == null) {
+                toast(R.string.folder_pack_failed)
+                renderBoard()
+                return@launch
+            }
+            uploader.enqueue(source)
+            toast(getString(R.string.folder_pack_ready, source.name))
             renderBoard()
         }
     }
@@ -742,6 +782,11 @@ class MainActivity : AppCompatActivity(), BoardAdapter.Listener {
             toast(R.string.file_receiving_tip)
             return
         }
+        // 文件夹条目：直接打开解包出来的目录，而不是 zip
+        folderDirOf(item)?.let { dir ->
+            openDirectory(dir)
+            return
+        }
         val local = hostLocalFile(item)
         if (local != null) {
             openLocalFile(local)
@@ -756,6 +801,20 @@ class MainActivity : AppCompatActivity(), BoardAdapter.Listener {
                 toast(getString(R.string.save_failed, t.message ?: ""))
             }
         }
+    }
+
+    /** 文件夹条目对应的本机目录（主机模式看传输板，客户端模式看自动解包结果）。 */
+    private fun folderDirOf(item: BoardItem): File? {
+        if (item.folder.isBlank()) return null
+        if (remoteUrl == null) {
+            runCatching {
+                val repository = LuoboApp.instance.repository
+                repository.get(item.id)?.folder?.takeIf { it.isNotBlank() }
+                    ?.let { File(repository.filesDir, it) }
+            }.getOrNull()?.let { if (it.isDirectory) return it }
+        }
+        val local = File(StorageLocator.mediaDir(this), sanitizeName(item.folder))
+        return local.takeIf { it.isDirectory }
     }
 
     private fun saveItem(item: BoardItem) {
@@ -878,6 +937,15 @@ class MainActivity : AppCompatActivity(), BoardAdapter.Listener {
             }
         } finally {
             connection.disconnect()
+        }
+        // 文件夹包：下载下来的 zip 同样解包一份，保持和主机端一致
+        if (item.folder.isNotBlank()) {
+            val folderDir = uniqueFile(dir, sanitizeName(item.folder))
+            if (BoardRepository.unpackZip(target, folderDir)) {
+                toast(getString(R.string.folder_unpacked, folderDir.absolutePath))
+            } else {
+                folderDir.deleteRecursively()
+            }
         }
         return target
     }
@@ -1136,14 +1204,13 @@ class MainActivity : AppCompatActivity(), BoardAdapter.Listener {
     private fun showPlusMenu() {
         val items = listOf(
             MENU_SCAN to R.string.action_scan,
-            MENU_PICK to R.string.action_open_folder,
-            MENU_CLIPBOARD to R.string.action_send_clipboard,
             MENU_BROWSER to R.string.action_open_browser,
+            MENU_PICK to R.string.action_open_folder,
             MENU_SETTINGS to R.string.action_settings,
             MENU_HELP to R.string.action_help,
-            MENU_CLEAR to R.string.action_clear,
             MENU_DISCONNECT to R.string.action_disconnect,
-            MENU_BATTERY to R.string.action_battery
+            MENU_BATTERY to R.string.action_battery,
+            MENU_MORE to R.string.action_more_info
         )
         val context = this
         val card = MaterialCardView(this).apply {
@@ -1206,12 +1273,10 @@ class MainActivity : AppCompatActivity(), BoardAdapter.Listener {
         when (itemId) {
             MENU_SCAN -> requestCameraAndScan()
             MENU_PICK -> openFolder()
-
-            MENU_CLIPBOARD -> sendClipboard()
             MENU_BROWSER -> openBoardInBrowser()
             MENU_SETTINGS -> showSettingsDialog()
             MENU_HELP -> showHelpDialog()
-            MENU_CLEAR -> confirmClearBoard()
+            MENU_MORE -> showMoreInfoDialog()
             MENU_DISCONNECT -> {
                 if (remoteUrl != null) disconnectRemote() else toast(R.string.no_target)
             }
@@ -1231,6 +1296,14 @@ class MainActivity : AppCompatActivity(), BoardAdapter.Listener {
         } catch (_: Throwable) {
             toast(R.string.open_failed)
         }
+    }
+
+    private fun requestFolderPick() {
+        if (client == null) {
+            toast(R.string.no_target)
+            return
+        }
+        runCatching { pickFolder.launch(null) }.onFailure { toast(R.string.open_failed) }
     }
 
     private fun requestCameraAndScan() {
@@ -1263,31 +1336,6 @@ class MainActivity : AppCompatActivity(), BoardAdapter.Listener {
     }
 
     // ==================== 对话框 ====================
-
-    private fun confirmClearBoard() {
-        if (client == null) {
-            toast(R.string.no_target)
-            return
-        }
-        MaterialAlertDialogBuilder(this)
-            .setTitle(R.string.board_clear_confirm)
-            .setMessage(R.string.board_clear_message)
-            .setPositiveButton(R.string.action_clear) { _, _ ->
-                val activeClient = client ?: return@setPositiveButton
-                lifecycleScope.launch {
-                    try {
-                        withContext(Dispatchers.IO) { activeClient.clear() }
-                        items = emptyList()
-                        renderBoard()
-                        toast(R.string.board_cleared)
-                    } catch (t: Throwable) {
-                        toast(getString(R.string.network_error, t.message ?: ""))
-                    }
-                }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
-    }
 
     private fun showSettingsDialog() {
         val container = LinearLayout(this).apply {
@@ -1323,7 +1371,6 @@ class MainActivity : AppCompatActivity(), BoardAdapter.Listener {
                 toast(R.string.settings_saved)
                 refresh(force = true)
             }
-            .setNeutralButton(R.string.settings_clear_board) { _, _ -> confirmClearBoard() }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
@@ -1341,12 +1388,55 @@ class MainActivity : AppCompatActivity(), BoardAdapter.Listener {
         )
         text.append("\n\n")
         text.append(getString(R.string.help_message, path))
-        MaterialAlertDialogBuilder(this)
+        val dialog = MaterialAlertDialogBuilder(this)
             .setTitle(R.string.help_title)
             .setMessage(text)
             .setPositiveButton(R.string.help_ok, null)
-            .setNeutralButton(R.string.help_open_folder) { _, _ -> openFolder() }
-            .show()
+            .create()
+        dialog.setOnShowListener { shrinkScrollIndicators(dialog) }
+        dialog.show()
+    }
+
+    /**
+     * 对话框内容可滚动时，标题与内容之间会浮现一条 1dp 指示线（scrollIndicator）。
+     * 这里把它收窄到原来的 0.8 并居中，视觉上更轻。
+     */
+    private fun shrinkScrollIndicators(dialog: AlertDialog) {
+        val ids = intArrayOf(
+            com.google.android.material.R.id.scrollIndicatorUp,
+            com.google.android.material.R.id.scrollIndicatorDown
+        )
+        ids.forEachIndexed { index, id ->
+            val indicator = dialog.findViewById<View>(id) ?: return@forEachIndexed
+            val parent = indicator.parent as? ViewGroup ?: return@forEachIndexed
+            indicator.post {
+                val target = (parent.width * 0.8f).toInt()
+                if (target <= 0) return@post
+                val params = indicator.layoutParams as? FrameLayout.LayoutParams ?: return@post
+                params.width = target
+                params.gravity = Gravity.CENTER_HORIZONTAL or
+                    (if (index == 0) Gravity.TOP else Gravity.BOTTOM)
+                indicator.layoutParams = params
+            }
+        }
+    }
+
+    /** 更多信息：显示配套仓库地址，点地址可跳浏览器。 */
+    private fun showMoreInfoDialog() {
+        val text = SpannableStringBuilder(getString(R.string.more_info_message))
+        Linkify.addLinks(text, Linkify.WEB_URLS)
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.more_info_title)
+            .setMessage(text)
+            .setPositiveButton(R.string.more_info_ok, null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.findViewById<TextView>(android.R.id.message)?.apply {
+                movementMethod = LinkMovementMethod.getInstance()
+                linksClickable = true
+            }
+        }
+        dialog.show()
     }
 
     private fun showAllFilesDialog() {
@@ -1530,12 +1620,11 @@ class MainActivity : AppCompatActivity(), BoardAdapter.Listener {
 
         private const val MENU_SCAN = 1
         private const val MENU_PICK = 2
-        private const val MENU_CLIPBOARD = 3
         private const val MENU_BROWSER = 4
         private const val MENU_SETTINGS = 5
         private const val MENU_HELP = 6
-        private const val MENU_CLEAR = 7
         private const val MENU_DISCONNECT = 8
         private const val MENU_BATTERY = 9
+        private const val MENU_MORE = 11
     }
 }

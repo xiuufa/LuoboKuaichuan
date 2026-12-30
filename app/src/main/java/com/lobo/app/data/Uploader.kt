@@ -28,12 +28,18 @@ class Uploader(
 
     enum class State { QUEUED, UPLOADING, PAUSED, FAILED, DONE, CANCELLED }
 
-    /** 上传数据源：文件、content Uri 等。 */
+    /** 上传数据源：文件、content Uri、打包好的文件夹 zip 等。 */
     abstract class Source {
         abstract val name: String
         abstract val size: Long
         abstract val mime: String
+
+        /** 非空表示这是一个「文件夹包」，主机收完会自动解包成同名目录。 */
+        open val folder: String get() = ""
         abstract fun open(): InputStream
+
+        /** 上传结束（完成 / 取消）后清理临时文件，比如打包产生的缓存 zip。 */
+        open fun release() {}
     }
 
     data class Task(
@@ -42,6 +48,7 @@ class Uploader(
         val size: Long,
         val mime: String,
         val source: Source,
+        val folder: String = "",
         val state: State = State.QUEUED,
         val sent: Long = 0L,
         val uploadId: String? = null,
@@ -70,7 +77,8 @@ class Uploader(
             name = source.name,
             size = source.size.coerceAtLeast(0L),
             mime = source.mime,
-            source = source
+            source = source,
+            folder = source.folder
         )
         synchronized(list) { list.add(task) }
         emit(force = true)
@@ -120,8 +128,13 @@ class Uploader(
 
     /** 从队列移除（失败条目「删除」用）。 */
     fun remove(taskId: String) {
-        synchronized(list) { list.removeAll { it.id == taskId } }
+        var source: Source? = null
+        synchronized(list) {
+            list.firstOrNull { it.id == taskId }?.let { source = it.source }
+            list.removeAll { it.id == taskId }
+        }
         emit(force = true)
+        runCatching { source?.release() }
     }
 
     fun clearFinished() {
@@ -161,7 +174,9 @@ class Uploader(
             var sent = task.sent
             if (uploadId == null || sent == 0L) {
                 val (sender, senderId) = senderProvider()
-                val ticket = client.initUpload(task.name, task.size, task.mime, sender, senderId)
+                val ticket = client.initUpload(
+                    task.name, task.size, task.mime, sender, senderId, task.folder
+                )
                 uploadId = ticket.uploadId
                 sent = ticket.offset
                 update(taskId) {
@@ -204,6 +219,7 @@ class Uploader(
             onBoardChanged()
             synchronized(list) { list.removeAll { it.id == taskId } }
             emit(force = true)
+            runCatching { task.source.release() }
         } catch (t: CancellationException) {
             throw t
         } catch (t: Throwable) {

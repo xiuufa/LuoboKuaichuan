@@ -58,7 +58,7 @@ constexpr uint64_t kMaxTextBytes = 1024ULL * 1024ULL;
 constexpr uint64_t kMaxFileBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kBigFileThreshold = 20ULL * 1024ULL * 1024ULL;
 constexpr const char* kAppName = "萝卜快传";
-constexpr const char* kVersionName = "1.0.0";
+constexpr const char* kVersionName = "1.1.0";
 constexpr const char* kApiApp = "LuoboKuaichuan";
 
 int64_t nowMillis() {
@@ -112,6 +112,28 @@ std::string hostName() {
     if (gethostname(buf, sizeof(buf) - 1) == 0) return std::string(buf);
     return "Linux PC";
 #endif
+}
+
+/** 当前可执行文件的绝对路径（注册右键菜单时要用）。 */
+std::string exePath() {
+#ifdef _WIN32
+    wchar_t buf[MAX_PATH] = {0};
+    const DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (len > 0) return fs::path(std::wstring(buf, len)).u8string();
+    return std::string();
+#else
+    char buf[4096] = {0};
+    const ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (len > 0) return std::string(buf, static_cast<size_t>(len));
+    return std::string();
+#endif
+}
+
+/** 给「打开方式」用的启动目标：AppImage 指向 .AppImage 本身，其它情况指向可执行文件。 */
+std::string launchPath() {
+    const char* appImage = std::getenv("APPIMAGE");
+    if (appImage && *appImage) return appImage;
+    return exePath();
 }
 
 std::string urlEncode(const std::string& in) {
@@ -250,6 +272,193 @@ void openBrowser(const std::string& url) {
 #endif
 }
 
+// ---------------------------------------------------------------- 命令行发文件
+// 「打开方式 / 右键发送」会把文件路径作为参数传进来：有实例在跑就直接投进它的传输板，
+// 没在跑就先起服务再投进去。走的是同一套 HTTP 上传接口，和网页端行为一致。
+
+std::string readDeviceId(const fs::path& dataDir) {
+    std::ifstream in(dataDir / ".luobo_id");
+    std::string id;
+    if (in) std::getline(in, id);
+    return id;
+}
+
+/** 把单个文件分片上传到指定主机；成功返回 true。 */
+bool uploadFileTo(const std::string& host, int port, const std::string& rawPath,
+                  const std::string& sender, const std::string& senderId) {
+    std::error_code ec;
+    const fs::path path = pathFromUtf8(rawPath);
+    if (!fs::is_regular_file(path, ec)) {
+        std::fprintf(stderr, "[send] 跳过（不是文件）: %s\n", rawPath.c_str());
+        return false;
+    }
+    const uint64_t size = fs::file_size(path, ec);
+    if (ec) return false;
+    const std::string name = toUtf8(path.filename());
+
+    httplib::Client cli(host, port);
+    cli.set_connection_timeout(3, 0);
+    cli.set_read_timeout(120, 0);
+    cli.set_write_timeout(120, 0);
+
+    json init;
+    init["name"] = name;
+    init["size"] = size;
+    init["mime"] = mimeFor(name);
+    init["sender"] = sender;
+    init["senderId"] = senderId;
+    auto res = cli.Post("/api/upload/init", init.dump(), "application/json");
+    if (!res || res->status / 100 != 2) return false;
+    const json ticket = json::parse(res->body, nullptr, false);
+    if (ticket.is_discarded() || !ticket.value("ok", false)) return false;
+    const std::string uploadId = ticket.value("uploadId", "");
+    if (uploadId.empty()) return false;
+    if (ticket.value("completed", false)) return true;
+
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    std::vector<char> buffer(1024 * 1024);
+    uint64_t offset = 0;
+    while (offset < size) {
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(size - offset, buffer.size()));
+        in.read(buffer.data(), static_cast<std::streamsize>(want));
+        const auto got = static_cast<size_t>(in.gcount());
+        if (got == 0) return false;
+        auto put = cli.Put(("/api/upload/" + uploadId + "?offset=" + std::to_string(offset)).c_str(),
+                           std::string(buffer.data(), got), "application/octet-stream");
+        if (!put || put->status / 100 != 2) return false;
+        offset += got;
+    }
+    auto done = cli.Post(("/api/upload/" + uploadId + "/complete").c_str(), "", "application/json");
+    return done && done->status / 100 == 2;
+}
+
+/** 依次上传一批文件，返回成功个数。 */
+int sendFilesTo(const std::string& host, int port, const std::vector<std::string>& files,
+                const std::string& sender, const std::string& senderId) {
+    int sent = 0;
+    for (const auto& file : files) {
+        if (uploadFileTo(host, port, file, sender, senderId)) {
+            ++sent;
+            std::fprintf(stderr, "[send] 已发送: %s\n", file.c_str());
+        } else {
+            std::fprintf(stderr, "[send] 发送失败: %s\n", file.c_str());
+        }
+    }
+    return sent;
+}
+
+// ---------------------------------------------------------------- 系统集成
+// Windows：写 HKCU 下的「打开方式」与右键菜单；Linux：写 ~/.local/share/applications 的 .desktop。
+
+#ifdef _WIN32
+std::wstring wide(const std::string& utf8) {
+    if (utf8.empty()) return std::wstring();
+    const int size = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
+    if (size <= 0) return std::wstring();
+    std::wstring out(static_cast<size_t>(size), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, &out[0], size);
+    out.resize(static_cast<size_t>(size) - 1);
+    return out;
+}
+
+void setRegString(const std::wstring& subKey, const wchar_t* name, const std::wstring& value) {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, subKey.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr,
+                        &key, nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+    RegSetValueExW(key, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(value.c_str()),
+                   static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+}
+#endif
+
+bool registerShellIntegration(std::string& detail) {
+    const std::string target = launchPath();
+    if (target.empty()) {
+        detail = "无法获取程序路径，注册失败";
+        return false;
+    }
+#ifdef _WIN32
+    const std::wstring exe = wide(target);
+    const std::wstring command = L"\"" + exe + L"\" \"%1\"";
+    // 「打开方式」列表：Applications\<exe>，任何文件都能选到我们
+    const std::wstring appKey = L"Software\\Classes\\Applications\\LuoboKuaichuan.exe";
+    setRegString(appKey, L"FriendlyAppName", L"萝卜快传");
+    setRegString(appKey + L"\\shell\\open\\command", nullptr, command);
+    // 右键菜单直接出现一项（Win11 收在「显示更多选项」里）
+    setRegString(L"Software\\Classes\\*\\shell\\LuoboKuaichuan", nullptr, L"用萝卜快传发送");
+    setRegString(L"Software\\Classes\\*\\shell\\LuoboKuaichuan", L"Icon", exe);
+    setRegString(L"Software\\Classes\\*\\shell\\LuoboKuaichuan\\command", nullptr, command);
+    detail = "已注册：「打开方式 → 萝卜快传」和右键「用萝卜快传发送」\n程序路径：" + target;
+    return true;
+#else
+    const char* home = std::getenv("HOME");
+    if (!home || !*home) {
+        detail = "找不到 HOME 目录，注册失败";
+        return false;
+    }
+    const fs::path dir = fs::path(home) / ".local/share/applications";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path file = dir / "luobo-kuaichuan.desktop";
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        detail = "无法写入 " + toUtf8(file);
+        return false;
+    }
+    out << "[Desktop Entry]\n"
+           "Type=Application\n"
+           "Version=1.0\n"
+           "Name=萝卜快传\n"
+           "GenericName=局域网文件互传\n"
+           "Comment=用萝卜快传把文件发到共享传输板\n"
+           "Exec=\""
+        << target
+        << "\" %F\n"
+           "Icon=luobo\n"
+           "Terminal=false\n"
+           "Categories=Utility;Network;FileTransfer;\n"
+           "MimeType=text/plain;application/pdf;application/zip;application/octet-stream;"
+           "image/png;image/jpeg;image/gif;image/webp;image/svg+xml;"
+           "video/mp4;video/x-matroska;audio/mpeg;audio/ogg;"
+           "application/vnd.android.package-archive;\n"
+           "StartupNotify=false\n";
+    out.close();
+    const std::string cmd = "update-desktop-database \"" + toUtf8(dir) + "\" >/dev/null 2>&1";
+    const int ignored = std::system(cmd.c_str());
+    (void)ignored;
+    detail = "已注册：「打开方式 → 萝卜快传」（找不到时选「其他应用」）\n桌面文件：" + toUtf8(file) +
+             "\n启动目标：" + target;
+    return true;
+#endif
+}
+
+bool unregisterShellIntegration(std::string& detail) {
+#ifdef _WIN32
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\LuoboKuaichuan.exe");
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\*\\shell\\LuoboKuaichuan");
+    detail = "已移除右键菜单与「打开方式」注册";
+    return true;
+#else
+    const char* home = std::getenv("HOME");
+    if (!home || !*home) {
+        detail = "找不到 HOME 目录";
+        return false;
+    }
+    const fs::path dir = fs::path(home) / ".local/share/applications";
+    const fs::path file = dir / "luobo-kuaichuan.desktop";
+    std::error_code ec;
+    fs::remove(file, ec);
+    const std::string cmd = "update-desktop-database \"" + toUtf8(dir) + "\" >/dev/null 2>&1";
+    const int ignored = std::system(cmd.c_str());
+    (void)ignored;
+    detail = ec ? ("移除失败：" + toUtf8(file)) : ("已移除 " + toUtf8(file));
+    return !ec;
+#endif
+}
+
 // 文件锁：避免同一数据目录被两个实例同时写
 // 直接尝试 bind 探测端口是否空闲（httplib 默认开 SO_REUSEPORT，单靠它 bind 不会报错）
 bool portIsFree(int port) {
@@ -379,6 +588,24 @@ public:
         writePortFile();
         logger_.log("HTTP 服务已启动: " + preferredUrl());
         if (openBrowserAtStart_) openBrowser(preferredUrl());
+        if (!startupFiles_.empty()) {
+            // 服务还没 listen，上传线程会先探测端口再发，避免自己连自己失败。
+            const int port = port_;
+            const std::vector<std::string> files = startupFiles_;
+            const std::string sender = deviceName_;
+            const std::string senderId = deviceId_;
+            std::thread([port, files, sender, senderId] {
+                for (int i = 0; i < 100; ++i) {
+                    httplib::Client probe("127.0.0.1", port);
+                    probe.set_connection_timeout(0, 200 * 1000);
+                    probe.set_read_timeout(1, 0);
+                    auto res = probe.Get("/api/info");
+                    if (res && res->status / 100 == 2) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                sendFilesTo("127.0.0.1", port, files, sender, senderId);
+            }).detach();
+        }
         if (shuttingDown_) {
             logger_.log("启动过程中收到关闭信号，跳过监听");
             return true;
@@ -389,6 +616,9 @@ public:
     }
 
     int port() const { return port_; }
+
+    /** 「打开方式」传进来的文件：服务起来后自动投进传输板。 */
+    void setStartupFiles(std::vector<std::string> files) { startupFiles_ = std::move(files); }
 
     /** 幂等关闭：停止按钮、Ctrl+C、SIGTERM、系统关机等信号重复到达时只执行一次。 */
     void requestShutdown() {
@@ -432,7 +662,8 @@ private:
         json u = json::array();
         for (const auto& url : urls) u.push_back(url);
         json features = json::array(
-            {"text", "file", "chunked-upload", "range-download", "qr", "shared-board", "shutdown"});
+            {"text", "file", "folder", "chunked-upload", "range-download", "qr", "shared-board",
+             "shutdown"});
         json out;
         out["ok"] = true;
         out["app"] = kApiApp;
@@ -456,8 +687,14 @@ private:
         return out.dump();
     }
 
-    static void jsonResponse(httplib::Response& res, const std::string& body, int status = 200) {
-        res.status = status;
+    /** 发送者显示名：客户端给的名字再补上来访 IP，例如「Windows · 192.168.1.7」；本机不补。 */
+    std::string senderFor(const httplib::Request& req, const std::string& requested) const {
+        const std::string base = requested.empty() ? deviceName_ : requested;
+        if (req.remote_addr.empty() || isLoopback(req.remote_addr)) return base;
+        return base + " · " + req.remote_addr;
+    }
+
+    static void jsonResponse(httplib::Response& res, const std::string& body, int status = 200) {        res.status = status;
         res.set_content(body, "application/json; charset=utf-8");
     }
     static void okResponse(httplib::Response& res, const json& body) {
@@ -533,7 +770,7 @@ private:
                 errorResponse(res, 413, "text too large");
                 return;
             }
-            const std::string sender = body->value("sender", "桌面端");
+            const std::string sender = senderFor(req, body->value("sender", "桌面端"));
             const std::string senderId = body->value("senderId", deviceId_);
             const auto item = repo_->addText(text, sender, senderId);
             json out;
@@ -549,8 +786,10 @@ private:
             const std::string name = body->value("name", "");
             const uint64_t size = body->value("size", static_cast<uint64_t>(0));
             const std::string mime = body->value("mime", "application/octet-stream");
-            const std::string sender = body->value("sender", "桌面端");
+            const std::string sender = senderFor(req, body->value("sender", "桌面端"));
             const std::string senderId = body->value("senderId", deviceId_);
+            // folder 非空表示这是文件夹包（客户端打好的 store zip），收完自动解包
+            const std::string folder = body->value("folder", "");
             if (name.empty()) {
                 errorResponse(res, 400, "name required");
                 return;
@@ -559,7 +798,7 @@ private:
                 errorResponse(res, 413, "file too large");
                 return;
             }
-            auto created = repo_->beginFile(name, size, mime, sender, senderId);
+            auto created = repo_->beginFile(name, size, mime, sender, senderId, folder);
             const std::string uploadId = created.first.id;
             {
                 std::lock_guard<std::mutex> lock(uploadsMu_);
@@ -831,6 +1070,7 @@ private:
     std::unique_ptr<luobo::BoardRepository> repo_;
     std::string deviceId_;
     std::string deviceName_;
+    std::vector<std::string> startupFiles_;
     int64_t startedAt_ = 0;
     httplib::Server svr_;
     std::mutex uploadsMu_;
@@ -867,6 +1107,9 @@ struct Options {
     std::string dataDir;
     std::string host = "0.0.0.0";
     bool openBrowser = true;
+    bool registerShell = false;
+    bool unregisterShell = false;
+    std::vector<std::string> files;  // 「打开方式 / 右键发送」传进来的文件
 };
 
 Options parseArgs(int argc, char** argv) {
@@ -886,10 +1129,22 @@ Options parseArgs(int argc, char** argv) {
             if (!value.empty()) opt.host = value;
         } else if (arg == "--no-browser") {
             opt.openBrowser = false;
+        } else if (arg == "--register") {
+            opt.registerShell = true;
+        } else if (arg == "--unregister") {
+            opt.unregisterShell = true;
         } else if (arg == "-h" || arg == "--help") {
-            std::printf("萝卜快传 桌面端 %s\n用法: luobo [--port 8080] [--data DIR] [--host 0.0.0.0] [--no-browser]\n",
-                        kVersionName);
+            std::printf(
+                "萝卜快传 桌面端 %s\n"
+                "用法: luobo [--port 8080] [--data DIR] [--host 0.0.0.0] [--no-browser] [文件...]\n"
+                "      luobo --register | --unregister\n\n"
+                "  文件...          直接把文件投进传输板（资源管理器「打开方式」/右键发送用）\n"
+                "      --register   注册系统「打开方式」与右键菜单（仅当前用户，可重复执行）\n"
+                "      --unregister 移除上面的注册\n",
+                kVersionName);
             std::exit(0);
+        } else if (!arg.empty() && arg[0] != '-') {
+            opt.files.push_back(arg);
         }
     }
     if (opt.dataDir.empty()) opt.dataDir = toUtf8(pathFromUtf8(exeDir()) / "Luobo");
@@ -906,12 +1161,28 @@ int readPortFile(const fs::path& dataDir) {
 void showFatal(const std::string& message) {
     std::fprintf(stderr, "%s\n", message.c_str());
 #ifdef _WIN32
-    MessageBoxA(nullptr, message.c_str(), "萝卜快传 - 启动失败", MB_ICONERROR | MB_OK);
+    // 用宽字符弹窗，中文在 GBK 系统上也不会乱码
+    MessageBoxW(nullptr, wide(message).c_str(), L"萝卜快传", MB_ICONERROR | MB_OK);
 #endif
 }
 
 int runApp(int argc, char** argv) {
     const Options opt = parseArgs(argc, argv);
+
+    // 注册 / 移除系统「打开方式」与右键菜单
+    if (opt.registerShell || opt.unregisterShell) {
+        std::string detail;
+        const bool ok = opt.unregisterShell ? unregisterShellIntegration(detail)
+                                            : registerShellIntegration(detail);
+        const std::string text = (ok ? "" : "操作失败：") + detail;
+        std::fprintf(stderr, "%s\n", text.c_str());
+#ifdef _WIN32
+        MessageBoxW(nullptr, wide(text).c_str(), ok ? L"萝卜快传" : L"萝卜快传 - 失败",
+                    MB_ICONINFORMATION | MB_OK);
+#endif
+        return ok ? 0 : 1;
+    }
+
     const fs::path dataDir = pathFromUtf8(opt.dataDir);
     std::error_code ec;
     fs::create_directories(dataDir, ec);
@@ -921,15 +1192,26 @@ int runApp(int argc, char** argv) {
     }
     InstanceLock lock(dataDir);
     if (!lock.ok()) {
-        // 已有实例占用同一数据目录：打开它的网页即可
+        // 已有实例占用同一数据目录：把「打开方式」传来的文件投进它的传输板，再打开网页
         const int runningPort = readPortFile(dataDir);
-        openBrowser("http://127.0.0.1:" + std::to_string(runningPort) + "/");
+        if (!opt.files.empty()) {
+            const int sent =
+                sendFilesTo("127.0.0.1", runningPort, opt.files, hostName(), readDeviceId(dataDir));
+            if (sent < static_cast<int>(opt.files.size())) {
+                showFatal("有 " + std::to_string(static_cast<int>(opt.files.size()) - sent) +
+                          " 个文件发送失败：传输板服务可能已经退出，请重新启动萝卜快传。");
+            }
+        }
+        if (opt.openBrowser) {
+            openBrowser("http://127.0.0.1:" + std::to_string(runningPort) + "/");
+        }
         return 0;
     }
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
 #endif
     App app(dataDir, opt.port, opt.host, opt.openBrowser);
+    app.setStartupFiles(opt.files);
     g_app = &app;
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);

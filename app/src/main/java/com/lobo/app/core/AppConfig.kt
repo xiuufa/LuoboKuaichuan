@@ -38,5 +38,5 @@ object AppConfig {
     const val APP_NAME = "萝卜快传"
     const val API_NAME = "LuoboKuaichuan"
     const val API_VERSION = 1
-    const val VERSION_NAME = "1.0.0"
+    const val VERSION_NAME = "1.1.0"
 }

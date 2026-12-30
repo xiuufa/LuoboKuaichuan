@@ -39,7 +39,7 @@ GET /api/info
   "app": "LuoboKuaichuan",
   "apiVersion": 1,
   "appName": "萝卜快传",
-  "versionName": "1.0.0",
+  "versionName": "1.1.0",
   "deviceName": "V2352GA",
   "deviceId": "3645b8db3f7f4488",
   "port": 8080,
@@ -52,7 +52,7 @@ GET /api/info
   "chunkSize": 524288,
   "bigFileThreshold": 20971520,
   "storagePath": "/storage/emulated/0/Luobo",
-  "features": ["text", "file", "chunked-upload", "range-download", "qr", "shared-board"],
+  "features": ["text", "file", "folder", "chunked-upload", "range-download", "qr", "shared-board"],
   "uptimeSeconds": 830
 }
 ```
@@ -66,6 +66,7 @@ GET /api/info
 | `chunkSize` | 推荐分片大小（1 MB） |
 | `bigFileThreshold` | 「大文件」阈值（20 MB），网页端据此决定删除时是否二次确认 |
 | `storagePath` | 主机端文件实际保存目录 |
+| `features` | 能力清单；含 `folder` 表示支持文件夹包（见 4.5） |
 
 探测一个地址是否为萝卜快传主机：请求 `GET /api/info`，`ok == true` 且 `app == "LuoboKuaichuan"` 即可。
 
@@ -101,7 +102,8 @@ GET /api/list?since=<version>
       "createdAt": 1793338318402,
       "state": "ready",
       "received": 1834202,
-      "fileName": "report.pdf"
+      "fileName": "report.pdf",
+      "folder": ""
     },
     {
       "id": "e5d8acb74317",
@@ -133,6 +135,8 @@ GET /api/list?since=<version>
 | `ready` | 已完成，可下载 / 打开 / 复制 |
 | `failed` | 异常（例如主机上文件丢失） |
 
+`folder`：文件夹包解包后的目录名；空串表示普通文件（见 [4.5](#45-文件夹包folder)）。
+
 ---
 
 ## 3. 发送文本
@@ -147,6 +151,9 @@ Content-Type: application/json
   "senderId": "pc-1a2b"      // 可选，设备标识，默认空
 }
 ```
+
+> `sender` 是「谁发的」显示名。主机若发现请求来自局域网（非 `127.0.0.1`），会自动在后面补上
+> 来源 IP，例如网页端传 `"Windows"`，传输板上显示为 `Windows · 192.168.1.7`。
 
 响应：
 
@@ -170,7 +177,7 @@ POST /api/upload/init
 Content-Type: application/json
 
 { "name": "movie.mkv", "size": 735000000, "mime": "video/x-matroska",
-  "sender": "pc-ubuntu", "senderId": "pc-1a2b" }
+  "sender": "pc-ubuntu", "senderId": "pc-1a2b", "folder": "" }
 ```
 
 响应：
@@ -245,6 +252,26 @@ DELETE /api/upload/{uploadId}
 
 删除未完成的条目与主机上的半成品文件。
 
+### 4.5 文件夹包（folder）
+
+浏览器 / APP 拿不到「文件夹」这种上传对象，因此**由客户端把整个文件夹打成一个 store（不压缩）
+zip** 再按普通文件上传，主机收完自动解包：
+
+- `init` 时多带 `folder`（文件夹名），`name` 为 `<文件夹名>.zip`，`mime` 为 `application/zip`；
+- 主机接收中的落盘名是 `<文件夹名>.zip.tmp`（普通文件同理，接收中为 `<原文件名>.tmp`）；
+- 收满后自动解包到 `<文件夹名>/`，并保留同名 zip；条目的 `folder` 字段返回实际目录名；
+- 删除该条目 / 清空传输板会同时删除 zip 与解包目录；
+- 重启主机时，保存目录里未被引用的 `*.zip.tmp`（上次中断的残留）会作为 `state=failed`
+  的条目加载进传输板，避免临时大文件悄悄堆积；
+- 约定：zip 必须是 **store 模式**（`method=0`，不压缩），条目路径相对文件夹根（不带顶层目录），
+  单包上限 4 GB（zip32）。安卓端与桌面端都按这个约定解包，遇到压缩条目会跳过。
+
+```jsonc
+// init 示例：发送手机相册里的 Photos 文件夹
+{ "name": "Photos.zip", "size": 3146095, "mime": "application/zip",
+  "folder": "Photos", "sender": "Android", "senderId": "web-8f3a" }
+```
+
 ### 上传示例（curl）
 
 ```bash
@@ -288,7 +315,8 @@ curl -s -o part.bin -H 'Range: bytes=1048576-2097151' http://127.0.0.1:8080/api/
 ```
 
 > 主机端接收完成的文件会以**原始文件名**保存在 `storagePath`（默认
-> `/storage/emulated/0/Luobo`）；重名时自动追加 ` (1)`、` (2)`。
+> `/storage/emulated/0/Luobo`）；接收过程中临时写成 `<原始文件名>.tmp`，重名时自动追加 ` (1)`、` (2)`。
+> 文件夹条目下载到的仍是打包好的 zip（解包结果只落在主机保存目录与主机端界面上）。
 
 ---
 
